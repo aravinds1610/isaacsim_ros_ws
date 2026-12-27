@@ -1,81 +1,84 @@
 # Vision-Guided AprilTag Sorting with a UR5e in Isaac Sim
 
-A learning project: a simulated UR5e with a Robotiq 2F-85 gripper picks AprilTag-marked cubes off a
-conveyor in **NVIDIA Isaac Sim**, driven over **ROS 2 Jazzy**, with **MoveIt 2 + NVIDIA cuMotion**
-for motion planning.
+A learning project: a simulated UR5e with a Robotiq 2F-85 gripper picks an AprilTag-marked cube and
+drops it in a bin, using NVIDIA Isaac Sim, ROS 2 Jazzy, MoveIt 2 and NVIDIA cuMotion.
 
-**Goal:** cubes spawn on a running conveyor at an interval. The camera reads each cube's AprilTag
-as **Good** or **Bad**. The robot picks Good cubes *off the moving belt* into the collection bin;
-Bad cubes ride off the belt's end into the waste bin.
+**Goal:** cubes spawn on a running conveyor at an interval. The robot picks Good cubes off the moving
+belt into the collection bin; Bad cubes ride off the end into the waste bin.
 
-## Current state (2026-10-10)
+## How it works
 
-| Stage | Status |
-|---|---|
-| Isaac ↔ ROS 2 bridge, sim-time alignment, gripper control | ✅ verified |
-| Perception: AprilTag → cube pose in the robot frame (~0.3 mm error) | ✅ verified |
-| Fixed-position pick → bin, planned with MoveIt's Pilz planner | ✅ verified (2026-09-27) |
-| **Fixed-position pick → bin, planned with cuMotion** | ✅ working; one known defect (below) |
-| Straight-line vertical moves for the cuMotion path | ⬜ next |
-| Bins in their final places + static collision scene | ⬜ |
-| Picking from the moving belt | ⬜ |
-| Timed spawning + Good/Bad sorting by tag ID | ⬜ |
-
-Measured on the cuMotion pick: no IK branch flips, worst joint tracking error 0.046 rad,
-fingertips within ~1 mm of the target at the grasp. cuMotion uses ~0.1 GB of GPU memory.
-
-## Architecture
-
-```
-Isaac Sim (host)              ROS 2 host                          Isaac ROS container
-----------------              ----------                          -------------------
-camera ─▶ /rgb ─────────────▶ cube_pose_publisher ─/cube_pose─┐
-                                                              ▼
-                              pick_orchestrator ─/compute_ik, /move_action─▶ move_group + cuMotion
-UR5e ◀─ /isaac_joint_commands ── (gripper only)                                  │
-     ◀─ /isaac_joint_commands ─────────────────────────────── joint_trajectory_controller
-     ─▶ /isaac_joint_states ──────────────────────────────▶   (ros2_control, topic_based)
+```mermaid
+flowchart LR
+    sim["Isaac Sim<br/>UR5e, camera, conveyor"]
+    pose["cube_pose_publisher<br/>reads the AprilTag"]
+    orch["pick_orchestrator<br/>runs the pick"]
+    subgraph docker["Isaac ROS container"]
+        mg["move_group + cuMotion<br/>plans"]
+        jtc["joint_trajectory_controller<br/>moves the arm"]
+    end
+    sim -- "/rgb, /camera_info" --> pose
+    pose -- "/cube_pose" --> orch
+    orch -- "IK and joint goals" --> mg
+    mg --> jtc
+    jtc -- "/isaac_joint_commands" --> sim
+    orch -- "gripper commands" --> sim
+    sim -- "/isaac_joint_states" --> jtc
 ```
 
-- **Isaac Sim** (native) simulates the robot, conveyor and camera. Action Graphs publish
-  `/isaac_joint_states`, `/clock`, `/rgb` and `/camera_info`, and apply `/isaac_joint_commands`.
-- **Host ROS 2 nodes** (`src/ur5e_isaac_control`):
-  - `cube_pose_publisher` detects the 36h11 tag with OpenCV and `solvePnP`, then corrects depth by
-    intersecting the camera ray with the known tag plane.
-  - `pick_orchestrator` runs the sequence home → approach → descend → grasp → lift → bin →
-    release → home. For each move it gets IK from MoveIt's `/compute_ik`, seeded at the current
-    pose, and sends a joint goal to `move_group`.
-- **Isaac ROS 4.6 container** (Docker, `--network host`): NVIDIA's `ur_isaac_sim.launch.py`. It
-  runs `move_group` with cuMotion as the planner, plus ros2_control's `joint_trajectory_controller`.
-  The `topic_based_ros2_control` plugin connects that controller to Isaac's topics.
-- Everything runs on **sim time** (`/clock`). The sim runs at ~0.4× real time on an RTX 4060
-  Laptop GPU (8 GB).
+## Run it
 
-## Repository layout
+First time here? Do the one-time setup in [Details](#details) first.
 
-| Path | Contents |
+Open `scenes/UR5e_Sim_V1.usd` in Isaac Sim, press Play and check the cube is in view. Then use
+three terminals (untested):
+
+```bash
+# 1. container
+isaac-ros activate
+ros2 launch /workspaces/isaac_ros-dev/launch/ur_isaac_sim.launch.py ur_type:=ur5e
+# 2. host
+ros2 launch ur5e_isaac_control pick_cumotion.launch.py
+# 3. host: one pick
+ros2 service call /pick_orchestrator/pick_once std_srvs/srv/Trigger
+```
+
+## What works
+
+State on 2026-10-10.
+
+| Part | Status |
 |---|---|
-| `src/ur5e_isaac_control/` | ROS 2 package: perception, orchestrator, launch files, URDF/SRDF for the Pilz path |
-| `src/ur5e_gripper_moveit_config/` | MoveIt Setup Assistant output (SRDF source for the Pilz path) |
-| `isaac_ros/` | Container side: `Dockerfile.cumotion`, Isaac ROS CLI config, patched launch file. Same layout as `~/workspaces/isaac_ros-dev/` |
-| `scenes/UR5e_Sim_V1.usd` | The Isaac stage (robot, conveyor and bins referenced from NVIDIA's online assets) |
-| `scripts/` | Helpers run inside Isaac's Script Editor: camera setup and extrinsic, scene measurement, tag decal, cube spawner |
-| `apriltags/` | 36h11 tags, ids 0–3 |
+| Isaac to ROS 2 bridge, sim time, gripper | Works |
+| Cube position from the AprilTag (about 0.3 mm error) | Works |
+| Fixed-position pick with MoveIt's Pilz planner | Works (2026-09-27) |
+| Fixed-position pick with cuMotion | Works, but the descent curves (see Known issues) |
+| Straight-line vertical moves for cuMotion | Next |
+| Bins in their final places, static collision scene | Not yet |
+| Picking from the moving belt | Not yet |
+| Timed spawning and Good/Bad sorting by tag ID | Not yet |
+| Learning the pick with ACT | Parked |
 
-## Prerequisites
+## Details
+
+<details>
+<summary>Requirements</summary>
 
 | | Requirement | Developed on |
 |---|---|---|
 | OS | Ubuntu 24.04 (native; WSL2 caused DDS discovery problems) | 24.04 |
-| GPU | NVIDIA, Ampere or newer, **≥ 8 GB VRAM** (Isaac Sim alone uses ~5 GB) | RTX 4060 Laptop, 8 GB |
-| Driver / CUDA | Driver ≥ 595, CUDA ≥ 13.2 (required by Isaac ROS 4.6) | 595.91 / 13.2 |
+| GPU | NVIDIA, Ampere or newer, **≥ 8 GB VRAM** (Isaac Sim 6.2 with this stage uses ~6.5 GB) | RTX 4060 Laptop, 8 GB |
+| Driver / CUDA | Driver ≥ 595, CUDA ≥ 13.2 (required by Isaac ROS 4.6) | 595.99 / 13.2 |
 | Disk | ~40 GB free (Isaac ROS image + build) | — |
-| Isaac Sim | 6.0.1, installed at `~/isaacsim` | 6.0.1 |
+| Isaac Sim | 6.2.0, installed at `~/isaacsim-6.2.0` (`~/isaacsim` is a symlink to it) | 6.2.0 |
 | ROS 2 | Jazzy at `/opt/ros/jazzy` | Jazzy |
 | Docker | Docker Engine + NVIDIA Container Toolkit, user in the `docker` group | Docker 29.9 |
-| Internet | Needed when opening the stage: robot, conveyor, bins and warehouse load from NVIDIA's online asset library (Isaac 6.0 paths) | — |
+| Internet | Needed when opening the stage: robot, conveyor, bins and warehouse load from NVIDIA's online asset library (the stage references Isaac 6.0 asset paths; these still load on 6.2) | — |
 
-### One-time setup
+</details>
+
+<details>
+<summary>One-time setup (untested)</summary>
 
 **1. Host ROS workspace**
 
@@ -115,24 +118,10 @@ Dockerfile changed.
 The stage finds the AprilTag texture by a path relative to itself
 (`../apriltags/…`), so the clone can live anywhere. Keep `scenes/` and `apriltags/` side by side.
 
-## Running a pick
+</details>
 
-Each run: open `scenes/UR5e_Sim_V1.usd` in Isaac, press Play, cube in view.
-
-```bash
-# 1. container
-isaac-ros activate
-ros2 launch /workspaces/isaac_ros-dev/launch/ur_isaac_sim.launch.py ur_type:=ur5e
-# 2. host
-ros2 launch ur5e_isaac_control pick_cumotion.launch.py
-# 3. host — fire one pick
-ros2 service call /pick_orchestrator/pick_once std_srvs/srv/Trigger
-```
-
-To record a run for analysis:
-`ros2 bag record -o ~/bags/<name> /clock /isaac_joint_commands /isaac_joint_states /cube_pose`.
-
-## Known issues
+<details>
+<summary>Known issues</summary>
 
 - **cuMotion's "straight" moves curve.** cuMotion plans in joint space and has no straight-line
   mode. During the final descent, the fingertips wander up to ~10 mm sideways. Each finger has
@@ -164,7 +153,83 @@ To record a run for analysis:
 - **GPU memory is the hardware limit:** 6.2 of 8 GB in use, GPU at 100%. Measure any new GPU
   consumer (depth camera, nvblox, …) before keeping it.
 
-## References
+</details>
+
+<details>
+<summary>What each part does</summary>
+
+- **Isaac Sim** (native) simulates the robot, conveyor and camera. Action Graphs publish
+  `/isaac_joint_states`, `/clock`, `/rgb` and `/camera_info`, and apply `/isaac_joint_commands`.
+- **Host ROS 2 nodes** (`src/ur5e_isaac_control`):
+  - `cube_pose_publisher` detects the 36h11 tag with OpenCV and `solvePnP`, then corrects depth by
+    intersecting the camera ray with the known tag plane.
+  - `pick_orchestrator` runs the sequence home → approach → descend → grasp → lift → bin →
+    release → home. For each move it gets IK from MoveIt's `/compute_ik`, seeded at the current
+    pose, and sends a joint goal to `move_group`.
+- **Isaac ROS 4.6 container** (Docker, `--network host`): NVIDIA's `ur_isaac_sim.launch.py`. It
+  runs `move_group` with cuMotion as the planner, plus ros2_control's `joint_trajectory_controller`.
+  The `topic_based_ros2_control` plugin connects that controller to Isaac's topics.
+- Everything runs on **sim time** (`/clock`). The sim runs at ~0.4× real time on an RTX 4060
+  Laptop GPU (8 GB).
+
+</details>
+
+<details>
+<summary>Repository layout</summary>
+
+| Path | Contents |
+|---|---|
+| `src/ur5e_isaac_control/` | ROS 2 package: perception, orchestrator, launch files, URDF/SRDF for the Pilz path |
+| `src/ur5e_gripper_moveit_config/` | MoveIt Setup Assistant output (SRDF source for the Pilz path) |
+| `isaac_ros/` | Container side: `Dockerfile.cumotion`, Isaac ROS CLI config, patched launch file. Same layout as `~/workspaces/isaac_ros-dev/` |
+| `scenes/UR5e_Sim_V1.usd` | The Isaac stage (robot, conveyor and bins referenced from NVIDIA's online assets) |
+| `scripts/` | Helpers run inside Isaac's Script Editor: camera setup and extrinsic, scene measurement, tag decal, cube spawner |
+| `apriltags/` | 36h11 tags, ids 0–3 |
+
+</details>
+
+<details>
+<summary>Measurements and recording a run</summary>
+
+Measured on the cuMotion pick: no IK branch flips, worst joint tracking error 0.046 rad,
+fingertips within ~1 mm of the target at the grasp. cuMotion uses ~0.1 GB of GPU memory.
+
+To record a run for analysis:
+`ros2 bag record -o ~/bags/<name> /clock /isaac_joint_commands /isaac_joint_states /cube_pose`.
+
+</details>
+
+<details>
+<summary>Next phase (parked): learn the pick with ACT</summary>
+
+*Not started. Begin only once the cuMotion pick is reliable (straight-line moves, bins in place). A
+pick that sometimes misses would teach the learned policy to miss.*
+
+**Idea:** the working perception + cuMotion pipeline becomes a scripted *expert*. Record many of its
+picks, then train **ACT** (Action Chunking with Transformers, ~80 M parameters, no language) to do the
+same pick from camera images alone. ACT fits this task because it is always the same pick, and it
+trains easily on the 8 GB laptop GPU.
+
+| Phase | What | Notes |
+|---|---|---|
+| 1. Record | Run the scripted pick many times; rosbag the camera images, joint states and commanded joints | Randomise cube position and rotation per pick. ~50–100 demos; at 0.4× real time roughly 1–1.5 h (estimate) |
+| 2. Convert | Rosbag → LeRobot dataset, offline in a Python venv | Keeps LeRobot out of the ROS Python environment |
+| 3. Train | ACT with LeRobot, Isaac Sim closed | Small model; fits 8 GB easily |
+| 4. Deploy | ROS 2 node: camera + joint states in → joint commands out to `/isaac_joint_commands` | Bypasses MoveIt, so no collision checking at run time |
+| 5. Compare | ACT vs the cuMotion pipeline: success rate, pick time, grasp precision | |
+
+**To add first:** a wrist camera on the gripper (Isaac Sim GUI + Action Graph publisher). ACT works
+much better with a close-up view next to the fixed camera.
+
+**Scope:**
+
+- **Belt:** start with stop-and-pick. Picking from the moving belt is possible but harder.
+- **Good/Bad:** ACT has no language, so the AprilTag reader decides which cubes it should pick.
+
+</details>
+
+<details>
+<summary>References</summary>
 
 - [Isaac ROS cuMotion (release 4.6)](https://nvidia-isaac-ros.github.io/v/release-4.6/repositories_and_packages/isaac_ros_cumotion/index.html) ·
   [cuMotion MoveIt plugin](https://nvidia-isaac-ros.github.io/v/release-4.6/repositories_and_packages/isaac_ros_cumotion/isaac_ros_cumotion_moveit/index.html) ·
@@ -176,3 +241,5 @@ To record a run for analysis:
 - [Isaac Sim documentation](https://docs.isaacsim.omniverse.nvidia.com/)
 - [Universal Robots ROS 2 description](https://github.com/UniversalRobots/Universal_Robots_ROS2_Description) ·
   [AprilTag](https://april.eecs.umich.edu/software/apriltag)
+
+</details>
